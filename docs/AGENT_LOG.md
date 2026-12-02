@@ -271,3 +271,44 @@ T14   PASS     14.55s
 KBD   PASS     0.23s
 15/15 PASS, 0 FAIL, 0 BLOCKED
 ```
+
+## Day 7 · 交付准备与干净解包复现
+
+冻结基线为 `day6-verified`（`cdee5c9`）。新增 `scripts/package.sh`，更新根目录 `README.md` 和 `docs/report.md`。默认生成 `dist/学号_姓名_Project.zip`。归档共 270 个文件，包含源码、项目文档、第三方许可证和两首自制 WAV。ROM 按 README 单独补入。学号、姓名、实体设备实听和正式 MP4 留待最终交付。
+
+在 WSL 2 Ubuntu 24.04.5 中从准备包复现。解包前目标目录为空，解包后检查其中没有 `.git/`、`build/`、`dist/` 和 ROM。单独复制开发工作区已有的课程 ROM，使用 `cmp` 逐字节核对，`wc -c` 为 337,268。实际执行的主要命令如下，`archive` 和 `project` 分别为准备包和开发工作区的绝对路径。
+
+```bash
+mkdir /tmp/kernboy_clean_verify
+cd /tmp/kernboy_clean_verify
+cmake -E tar xf "$archive"
+cp "$project/assets/roms/Javreak-Out.gba" assets/roms/Javreak-Out.gba
+cmp "$project/assets/roms/Javreak-Out.gba" assets/roms/Javreak-Out.gba
+make -j"$(nproc)" build/kernel.elf build/disk.img
+./scripts/test.sh --case T07
+./scripts/test.sh --all
+```
+
+干净构建生成 1,429,016 字节的内核 ELF 和 2,214,912 字节的资源盘。T07 单跑两次播放各 1 秒的测试音，左右声道分别测得 439.99 Hz 和 879.99 Hz。全量退出码为 0，逐项输出如下。
+
+```text
+CASE  STATUS   ELAPSED
+T01   PASS     0.07s
+T02   PASS     0.08s
+T03   PASS     0.23s
+T04   PASS     0.09s
+T05   PASS     0.11s
+T06   PASS     0.16s
+T07   PASS     2.68s
+T08   PASS     23.10s
+T09   PASS     124.82s
+T10   PASS     13.62s
+T11   PASS     10.27s
+T12   PASS     17.88s
+T13   PASS     157.56s
+T14   PASS     11.61s
+KBD   PASS     0.11s
+15/15 PASS, 0 FAIL, 0 BLOCKED
+```
+
+T09 的 120.010 秒窗口平均 58.43 FPS，最低水位 1,920 帧，欠载增量为 0。录音校验覆盖全部 5,760,736 个双声道 PCM 帧。T13 普通窗口平均 58.99 FPS，压测窗口持续 120.850 秒，平均 58.45 FPS，最低水位 1,440 帧，欠载增量为 0。恢复窗口平均 59.99 FPS。本地运行记录保存在 `build/day7-clean/` 下的 `build.log`、`T07.log`、`all.log`、`summary.log` 和 `exit-code.txt`。
