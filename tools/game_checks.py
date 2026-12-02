@@ -1,6 +1,34 @@
 """QMP gameplay observations for the course's pinned Javreak-Out ROM."""
 import re
 import time
+from queue import Empty
+from qmp_client import GuestNotRunning
+
+
+class LiveEnd:
+    """Observe T09's final 120s GAMESTAT and E2 snapshot; leave PASS for the runner."""
+    def __init__(self, messages):
+        self.messages = messages
+        self.duration_ms = None
+        self.finished = False
+
+    def poll(self, wait=0):
+        limit = time.monotonic() + wait
+        while not self.finished:
+            try:
+                line = self.messages.get(timeout=max(0, limit-time.monotonic()))
+            except Empty:
+                return False
+            if line is None or line.startswith(("[PASS]", "[FAIL]")):
+                raise ValueError(f"T09 terminal markers missing before {line or 'serial EOF'}")
+            stat = re.match(r"^GAMESTAT ms=(\d+) ", line)
+            if stat and int(stat[1]) >= 120_000:
+                self.duration_ms = int(stat[1])
+            if line.startswith("E2STAT mode=normal reason=final "):
+                if self.duration_ms is None:
+                    raise ValueError("T09 stopped before its 120-second GAMESTAT")
+                self.finished = True
+        return True
 
 
 def capture(qmp, folder, name):
@@ -139,7 +167,7 @@ def game_over_screen(pixels):
     return True
 
 
-def exercise_live(qmp, folder, proc, deadline, title, phases=None):
+def exercise_live(qmp, folder, proc, deadline, title, phases=None, terminal=None):
     from pathlib import Path
     from tempfile import TemporaryDirectory
 
@@ -164,15 +192,19 @@ def exercise_live(qmp, folder, proc, deadline, title, phases=None):
     removed = set()
     board_was_missing = False
     probe = 0
+    last_capture = start
+    pixels = None
     with TemporaryDirectory(prefix="kernboy-live-") as temp, (folder / "live-input.txt").open("w") as log:
         temp = Path(temp)
         last_phase = None
         log.write("seconds paddle ball_x ball_y key catches missing_bricks" + (" phase" if phases else "") + "\n")
         try:
-            while phases or time.monotonic()-start < 119.0:
+            while not terminal or not terminal.poll():
                 now = time.monotonic()
-                if now >= deadline or proc.poll() is not None:
-                    raise RuntimeError("guest exited or timed out during live gameplay")
+                if now >= deadline:
+                    raise TimeoutError(f"{case} timed out during live gameplay")
+                if proc.poll() is not None:
+                    raise EOFError(f"{case} guest exited during live gameplay")
                 if now < next_action:
                     time.sleep(next_action - now)
                 now = time.monotonic()
@@ -185,6 +217,10 @@ def exercise_live(qmp, folder, proc, deadline, title, phases=None):
                     last_phase = phase
                 next_action = now + 0.075
                 pixels = capture(qmp, temp, "current")
+                captured = time.monotonic()
+                if terminal and captured-last_capture > 1:
+                    raise ValueError(f"T09 missing QMP samples for {captured-last_capture:.3f}s")
+                last_capture = captured
                 # Check every capture. Five-second evidence images alone can
                 # all land while the moving ball is above/below a cropped area.
                 field = pixels[2*16*480*3:2*143*480*3]
@@ -278,9 +314,26 @@ def exercise_live(qmp, folder, proc, deadline, title, phases=None):
                           f"{ball[1] if ball else None} {held or '-'} {catches} {len(removed)}"
                           + (f" {phase}" if phases else "") + "\n")
                 prev_ball, prev_paddle = ball, paddle
+        except GuestNotRunning:
+            # PSCI can stop the CPU between the last screenshot and key-up.
+            # Require both real shutdown and the guest's 120s terminal serial.
+            if (not terminal or qmp.command("query-status")["status"] != "shutdown" or
+                    not terminal.poll(wait=1)):
+                raise
         finally:
-            if held:
+            if held and phases and proc.poll() is None:
                 qmp.key(held, False)
+        if terminal:
+            end = time.monotonic()
+            if not terminal.finished or pixels is None or end-last_capture > 1:
+                raise ValueError("T09 has no recent QMP capture at the guest's final snapshot")
+            # T09 keeps QMP alive after SYSTEM_OFF so this reads the actual
+            # terminal scanout, even when it equals the last sampled frame.
+            capture(qmp, folder, "live-final")
+            final_capture = time.monotonic()
+            log.write(f"# final guest_ms={terminal.duration_ms} last_capture_s={last_capture-start:.3f} "
+                      f"terminal_s={end-start:.3f} final_capture_s={final_capture-start:.3f} "
+                      "screenshot=live-final.ppm\n")
     if not catches or not removed:
         raise ValueError(f"no verified paddle catch or destroyed brick: {catches=}, {removed=}")
     if min(directions.values()) < 2 or thirds != {0, 1, 2}:
@@ -328,7 +381,7 @@ def exercise_game(case, folder, proc, messages, qmp, until, deadline):
             exercise_live(qmp, folder, proc, deadline, title, phases)
             send(b"q")
         else:
-            exercise_live(qmp, folder, proc, deadline, title)
+            exercise_live(qmp, folder, proc, deadline, title, terminal=LiveEnd(messages))
     else:
         raise ValueError(f"unexpected gameplay case {case}")
 
@@ -339,8 +392,8 @@ def check_game_stats(folder):
     rows = [tuple(map(int, m.groups())) for m in pattern.finditer((folder / "serial.log").read_text())]
     if len(rows) < 2 or rows[0][0] != 0 or rows[-1][0] < 120_000:
         raise ValueError("GAMESTAT does not span the required 120 seconds")
-    if any(row[4] != 0 for row in rows):
-        raise ValueError("audio_underruns must remain zero over the entire T09 session")
+    if any(row[4] != 0 or not 0 < row[3] <= 6*480 for row in rows):
+        raise ValueError("T09 requires a valid nonzero audio watermark and zero underruns at every sample")
     rates = []
     for prev, curr in zip(rows, rows[1:]):
         ms, frames, switches, water, underruns = curr
@@ -351,8 +404,8 @@ def check_game_stats(folder):
             raise ValueError(f"invalid GAMESTAT progress at {ms} ms")
         if dt >= 1000 and (frames == prev[1] or switches == prev[2]):
             raise ValueError(f"game or scheduler stalled at {ms} ms")
-        if underruns != rows[0][4] or (rows[0][3] > 0 and water == 0):
-            raise ValueError(f"audio depleted at {ms} ms: min={water}, underruns={underruns}")
+        if water > prev[3]:
+            raise ValueError(f"cumulative audio minimum increased at {ms} ms: {water}")
         rates.append((ms, (frames-prev[1])*1000/dt, switches-prev[2], water, underruns))
     table = ["elapsed_ms fps switches_delta min_audio_frames underruns"]
     table.extend(f"{ms} {fps:.2f} {switches} {water} {count}" for ms,fps,switches,water,count in rates)

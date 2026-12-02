@@ -8,6 +8,12 @@ import time
 
 from verify_audio import verify_bgm
 
+COUNTERS = ("frames", "switches", "iterations", "underruns")
+THREADS = {"boot", "idle", "gba", "bgm", "stress"}
+STAT_FIELDS = {"mode", "reason", "state", "elapsed_ms", "fps_milli", "min_audio_frames",
+               "min_audio_ms", "stress_iters", *COUNTERS, *("total_"+k for k in COUNTERS)}
+THREAD_FIELDS = {"mode", "reason", "name", "switches", "ticks", "total_switches", "total_ticks"}
+
 
 class StressPhases:
     def __init__(self, qmp, expect):
@@ -15,6 +21,7 @@ class StressPhases:
         self.phase = "baseline"
         self.started = time.monotonic()
         self.restored_directions = set()
+        self.have_recovery_sample = False
 
     def advance(self, elapsed):
         age = time.monotonic() - self.started
@@ -28,25 +35,35 @@ class StressPhases:
                 self.qmp.key("f2", False)
             self.phase = "stress" if enable else "recovery"
             self.started = time.monotonic()
-        elif self.phase == "recovery" and age >= 3.25:
-            if self.restored_directions == {"left", "right"} or age > 12:
+        elif self.phase == "recovery":
+            # A game-over/title transition spans several seconds. Let the
+            # ordinary gameplay deadline bound this phase and require actual
+            # input in both directions after the mode change.
+            if age >= 3.25 and self.restored_directions == {"left", "right"}:
                 return None
+            self.have_recovery_sample = True
         return self.phase
 
     def response(self, direction):
-        if self.phase == "recovery":
+        if self.phase == "recovery" and self.have_recovery_sample:
             self.restored_directions.add(direction)
 
 
 def snapshots(path):
     """Group each atomic snapshot with its per-thread context switch/tick counts."""
     groups = []
-    for line in path.read_text().splitlines():
+    for number, line in enumerate(path.read_text().splitlines(), 1):
         if not line.startswith(("E2STAT ", "E2THREAD ")):
             continue
         kind, *items = line.split()
         fields = dict(item.split("=", 1) for item in items)
-        for k in fields.keys() - {"name", "mode", "reason", "state"}:
+        required = STAT_FIELDS if kind == "E2STAT" else THREAD_FIELDS
+        if len(items) != len(fields) or fields.keys() != required:
+            raise ValueError(f"{path}:{number}: duplicate or unexpected fields in {kind}, "
+                             f"missing={sorted(required-fields.keys())}, extra={sorted(fields.keys()-required)}")
+        for k in required - {"name", "mode", "reason", "state"}:
+            if not re.fullmatch(r"\d+\.\d{3}" if k == "min_audio_ms" else r"\d+", fields[k]):
+                raise ValueError(f"{path}:{number}: invalid {k}={fields[k]}")
             fields[k] = float(fields[k]) if k == "min_audio_ms" else int(fields[k])
         if kind == "E2STAT":
             if fields["reason"] == "start":
@@ -56,6 +73,8 @@ def snapshots(path):
             fields["threads"] = {}
             groups[-1].append(fields)
         else:
+            if not groups:
+                raise ValueError(f"{path}:{number}: E2THREAD appeared before an E2STAT snapshot")
             row = groups[-1][-1]
             if (fields["mode"], fields["reason"]) != (row["mode"], row["reason"]):
                 raise ValueError("E2THREAD does not match its E2STAT snapshot")
@@ -65,6 +84,13 @@ def snapshots(path):
             row["threads"][name] = fields
     if len(groups) != 3:
         raise ValueError(f"expected baseline, stress and recovery; got {len(groups)} windows")
+    for previous, current in zip(groups, groups[1:]):
+        end, start = previous[-1], current[0]
+        if (any(end["total_"+k] != start["total_"+k] for k in COUNTERS) or
+                end["threads"].keys() != start["threads"].keys() or
+                any(end["threads"][n][k] != start["threads"][n][k] for n in end["threads"]
+                    for k in ("total_switches", "total_ticks"))):
+            raise ValueError(f"lifetime counters changed across atomic F2 boundary {start['mode']}")
     return groups
 
 
@@ -75,37 +101,57 @@ def check_window(rows, label, duration, end_reason):
     first, last = rows[0], rows[-1]
     if last["elapsed_ms"] < duration:
         raise ValueError(f"{label}: measured {last['elapsed_ms']} ms; required {duration} ms")
-    counters = ("frames", "switches", "iterations", "underruns")
     prev = first
     for row in rows:
         ms = row["elapsed_ms"]
+        if row is not first and row is not last and row["reason"] not in ("periodic", "query"):
+            raise ValueError(f"{label}: unexpected sample reason {row['reason']} at {ms} ms")
         if row["mode"] != mode or row["underruns"] or row["total_underruns"]:
             raise ValueError(f"{label}: mode or audio underruns at {ms} ms")
+        # elapsed_ms is truncated from microseconds; the guest rounds milli-FPS.
+        fps = row["fps_milli"]
+        if ((not ms and (fps or row["frames"])) or
+                (ms and not row["frames"]*1e6/(ms+1)-0.5 <= fps <= row["frames"]*1e6/ms+0.5)):
+            raise ValueError(f"{label}: FPS {fps}/1000 disagrees with {row['frames']} frames in {ms} ms")
         if (row["state"] != mode.upper() or row["stress_iters"] != row["total_iterations"] or
                 abs(row["min_audio_ms"] - row["min_audio_frames"]/48) > 0.001):
             raise ValueError(f"{label}: state, audio time or iteration fields disagree at {ms} ms")
-        if any(row["total_"+k] - first["total_"+k] != row[k] for k in counters):
+        if any(row["total_"+k] - first["total_"+k] != row[k] for k in COUNTERS):
             raise ValueError(f"{label}: window and cumulative counters disagree at {ms} ms")
         threads = row["threads"]
-        if not {"gba", "bgm", "stress"} <= threads.keys():
-            raise ValueError(f"{label}: missing game, BGM or enabled stress thread")
-        if sum(t["switches"] for t in threads.values()) != row["switches"]:
+        if threads.keys() != THREADS:
+            raise ValueError(f"{label}: unexpected live thread set at {ms} ms: {sorted(threads)}")
+        for name, t in threads.items():
+            for k in ("switches", "ticks"):
+                if (t["total_"+k]-first["threads"][name]["total_"+k] != t[k] or
+                        t[k] < prev["threads"][name][k]):
+                    raise ValueError(f"{label}: inconsistent {name}.{k} at {ms} ms")
+        if any(sum(t[k] for t in threads.values()) != row[k] for k in ("switches", "total_switches")):
             raise ValueError(f"{label}: thread switches do not sum to scheduler total")
+        if threads["boot"]["switches"] or threads["boot"]["ticks"]:
+            raise ValueError(f"{label}: bootstrap thread unexpectedly ran at {ms} ms")
+        if mode == "stress" and (threads["idle"]["switches"] or threads["idle"]["ticks"]):
+            raise ValueError(f"{label}: idle ran while normal-priority stress was runnable")
         if mode == "normal" and (
                 threads["stress"]["switches"] or threads["stress"]["ticks"] or row["iterations"]):
             raise ValueError(f"{label}: disabled stress thread ran at {ms} ms")
+        if not 0 < row["min_audio_frames"] <= 6*480 or row["min_audio_frames"] > prev["min_audio_frames"]:
+            raise ValueError(f"{label}: invalid window minimum {row['min_audio_frames']}")
         if row is not first:
             dt = ms - prev["elapsed_ms"]
             if dt < 0 or dt > 6500 or (dt == 0 and row["reason"] == "periodic"):
                 raise ValueError(f"{label}: invalid sample interval {dt} ms")
-            if any(row[k] < prev[k] for k in counters):
+            if any(row[k] < prev[k] for k in COUNTERS):
                 raise ValueError(f"{label}: counters went backwards")
-            if not 0 < row["min_audio_frames"] <= 6*480:
-                raise ValueError(f"{label}: invalid ring minimum {row['min_audio_frames']}")
             if dt >= 1000:
                 required = ["gba", "bgm"] + (["stress"] if mode == "stress" else [])
+                # A short, high-priority BGM refill may finish between ticks.
+                # Its context-switch count and the independently recorded PCM
+                # demonstrate execution. Long-running GBA and load must also accrue ticks.
+                cpu_bound = ["gba", "stress"] if mode == "stress" else ["gba"]
                 if (row["frames"] == prev["frames"] or
                         any(threads[n]["switches"] <= prev["threads"][n]["switches"] for n in required) or
+                        any(threads[n]["ticks"] <= prev["threads"][n]["ticks"] for n in cpu_bound) or
                         (mode == "stress" and row["iterations"] <= prev["iterations"])):
                     raise ValueError(f"{label}: game, BGM or load stopped progressing at {ms} ms")
         prev = row
@@ -161,19 +207,22 @@ def check_stress_results(folder):
         switches, frames, water = end["switches"], end["frames"], end["min_audio_frames"]
         lines.append(f"{label} {seconds:.3f} {frames} {frames/seconds:.2f} {switches} "
                      f"{switches/seconds:.2f} {water} {water/48:.2f} {end['underruns']} {end['iterations']}")
-    lines.append("phase thread switches switch_share_pct ticks tick_share_pct")
-    for label, end in phases:
+    lines.append("phase thread switches_begin switches_end switches switch_share_pct "
+                 "ticks_begin ticks_end ticks tick_share_pct")
+    for (label, end), rows in zip(phases, (baseline, stress, restored), strict=True):
         ticks = sum(t["ticks"] for t in end["threads"].values())
+        if not ticks or not end["switches"]:
+            raise ValueError(f"{label}: cannot calculate shares without ticks and switches")
         for name, t in end["threads"].items():
-            lines.append(f"{label} {name} {t['switches']} {100*t['switches']/end['switches']:.2f} "
-                         f"{t['ticks']} {100*t['ticks']/ticks:.2f}")
+            first = rows[0]["threads"][name]
+            lines.append(f"{label} {name} {first['total_switches']} {t['total_switches']} "
+                         f"{t['switches']} {100*t['switches']/end['switches']:.2f} "
+                         f"{first['total_ticks']} {t['total_ticks']} {t['ticks']} {100*t['ticks']/ticks:.2f}")
     lines.extend(screen_evidence(folder))
-    duration = sum(end["elapsed_ms"] for _, end in phases)/1000
-    # The last score rest and WAV device shutdown can trim the audible endpoint.
     result = StringIO()
     with redirect_stdout(result):
         verify_bgm(folder / "out.wav", Path(__file__).resolve().parents[1]/"assets/music/bgm1.wav",
-                   minimum_seconds=duration-0.25)
+                   minimum_seconds=120, trace=folder/"pcm-boundaries.tsv")
     audio = result.getvalue().strip()
     (folder / "audio-check.txt").write_text(audio+"\n")
     lines.append(audio)

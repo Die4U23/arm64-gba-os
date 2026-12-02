@@ -8,6 +8,7 @@ import sys
 import time
 
 from game_checks import capture, paddle_x
+from hud_checks import check_notice
 from verify_audio import verify_bgm
 
 CHECKPOINTS = (48, 56, 64, 80)
@@ -32,17 +33,8 @@ def require_line(phase, expected):
     return lines
 
 
-def check_notice(pixels, label, text):
-    # The 2x HUD uses a dark strip and one 8px column per character. Pair
-    # the serial text with visible glyphs, including the filename extension.
-    width = 8 + 8*len(text)
-    if pixels[:3*width] != bytes((16, 24, 32))*width:
-        raise ValueError(f"{label} missing on-screen notice bar: {text}")
-    for col, char in enumerate(text):
-        lit = any(pixels[3*(480*y+x):3*(480*y+x+1)] == b"\xff"*3
-                  for y in range(4, 14) for x in range(4+8*col, 10+8*col))
-        if lit != (char != " "):
-            raise ValueError(f"{label}: expected visible notice {text!r}, column {col}")
+def slot_writes(lines):
+    return [int(match[1]) for line in lines if (match := re.fullmatch(r"slot_writes=(\d+)", line))]
 
 
 def notice(guest, phase, name, text):
@@ -101,12 +93,18 @@ def seed(case, folder, disk, boot):
         guest.launch()
         move(guest, "right")
         advance(guest, 8)
+        guest.step(b"u")  # Report the unrestricted budget and pre-F5 block-write count.
         guest.tap("f5")
         notice(guest, phase, "saved-feedback", "Saved")
         saved.extend(replay(guest, phase, "reference"))
     before = disk.read_bytes()
     boot(case, phase, disk, save)
-    require_line(phase, "Saved")
+    lines = require_line(phase, "Saved")
+    marker = lines.index("Saved")
+    before_save, after_save = slot_writes(lines[:marker]), slot_writes(lines[marker + 1:])
+    if not before_save or not after_save or after_save[0] <= before_save[-1]:
+        raise ValueError(f"{phase}: F5 reported Saved without a block-write increase: "
+                         f"{before_save} -> {after_save}")
     after = disk.read_bytes()
     slot = read_slot(after)
     if len(before) != len(after) or after[:-len(slot)] != before[:-len(slot)]:
@@ -196,8 +194,7 @@ def no_space(case, folder, disk, boot):
     boot(case, phase, disk, limited)
     require_line(phase, "Loaded")
     lines = require_line(phase, "Save slot too small")
-    counts = [int(match.group(1)) for line in lines
-              if (match := re.fullmatch(r"slot_writes=(\d+)", line))]
+    counts = slot_writes(lines)
     if len(counts) < 3 or len(set(counts[-3:])) != 1:
         raise ValueError(f"failed F5 changed the block-write count or evidence is missing: {counts}")
     budgets = [int(match.group(1)) for line in lines

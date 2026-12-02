@@ -4,6 +4,7 @@ import shutil
 import time
 
 from game_checks import capture, paddle_x
+from hud_checks import check_notice
 from verify_audio import verify_controls
 
 
@@ -12,20 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def check_paddle(guest, folder, label, key, status):
     screen = capture(guest.qmp, folder, f"{label}-before")
-    # Check visible text cells inside the HUD, separately from serial feedback.
-    # A clear bar or text missing its filename, state or volume fails here.
-    background = bytes((16, 24, 32))
-    if screen[:3*(8+8*len(status))] != background*(8+8*len(status)):
-        raise ValueError(f"{label}: expected music notice is not visible")
-    for pos, ch in enumerate(status):
-        cells = []
-        for y in range(4, 14, 2):
-            for x in range(4+8*pos, 10+8*pos, 2):
-                offset = 3*(y*480+x)
-                cells.append(screen[offset:offset+3])
-        if any(p not in (background, b"\xff\xff\xff") for p in cells) or (
-                (b"\xff\xff\xff" in cells) != (ch != " ")):
-            raise ValueError(f"{label}: missing or unexpected glyph at column {pos}")
+    check_notice(screen, label, status)
     start = paddle_x(screen)
     guest.qmp.key(key, True)
     try:

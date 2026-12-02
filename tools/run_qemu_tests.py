@@ -2,11 +2,14 @@
 import argparse
 from pathlib import Path
 from queue import Empty, Queue
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from threading import Thread
 import time
+import wave
 
 from qmp_client import QMP
 from game_checks import exercise_game, check_game_stats, launch_game
@@ -31,15 +34,18 @@ def check_screenshot(path, second):
         pixels = stream.read()
     if len(pixels) != 480 * 320 * 3:
         raise ValueError("incomplete screenshot")
-    bg = (16, 24, 32)
-    for x, y, color in [(0, 0, bg), (31, 48, bg), (32, 48, (255, 0, 0)),
-                         (80, 80, (255, 0, 0)), (144, 80, bg),
-                         (230, 80, (255, 255, 0) if second else (0, 255, 0)),
-                         (385, 80, (0, 0, 255)), (336, 144, bg)]:
-        offset = (y * 480 + x) * 3
-        actual = tuple(pixels[offset:offset + 3])
-        if actual != color:
-            raise ValueError(f"{path.name} pixel ({x},{y}): expected {color}, got {actual}")
+    background = bytes((16, 24, 32)) * 480
+    blocks = bytearray(background)
+    middle = (255, 255, 0) if second else (0, 255, 0)
+    for x, color in [(32, (255, 0, 0)), (184, middle), (336, (0, 0, 255))]:
+        blocks[3*x:3*(x+112)] = bytes(color) * 112
+    for y in range(320):
+        expected = blocks if 48 <= y < 144 else background
+        row = pixels[y*1440:(y+1)*1440]
+        if row != expected:
+            x = next(i for i, (a, b) in enumerate(zip(row, expected)) if a != b) // 3
+            raise ValueError(f"{path.name} pixel ({x},{y}): expected "
+                             f"{tuple(expected[x*3:x*3+3])}, got {tuple(row[x*3:x*3+3])}")
     return pixels
 
 
@@ -50,6 +56,29 @@ def collect_serial(proc, log, messages):
             stream.flush()
             messages.put(line.decode(errors="replace").strip())
     messages.put(None)
+
+
+def check_serial_terminal(path, case):
+    lines = path.read_text(errors="replace").splitlines()
+    markers = []
+    for line in lines:
+        if line.startswith(("[FAIL]", "PANIC ", "ERROR ", "FATAL ")):
+            raise ValueError(f"{case}: guest serial failure: {line}")
+        if line.startswith("[PASS]"):
+            markers.append(line)
+    if markers != [f"[PASS] {case}"] or lines[-1:] != markers:
+        raise ValueError(f"{case}: expected a single final PASS, saw {markers}, tail={lines[-1:]}")
+
+
+def quit_after_guest_shutdown(qmp, deadline):
+    # T09 keeps QMP open for the final screendump. Only quit after PSCI has
+    # actually stopped the VM, so a PASS printed by a hung guest cannot pass.
+    while time.monotonic() < deadline:
+        if qmp.command("query-status")["status"] == "shutdown":
+            qmp.command("quit")
+            return
+        time.sleep(0.01)
+    raise TimeoutError("T09 guest did not shut down after its terminal marker")
 
 
 def until(messages, target, deadline):
@@ -124,6 +153,11 @@ def run_guest(case, folder, socket_dir, *, disk=None, callback=None, missing=Fal
         disk = folder / "disk.img"
         subprocess.run([sys.executable, "tools/mkdisk.py", disk, "--file", f"fixture.bin={fixture}"],
                        check=True)
+        if case == "T06":
+            neighbor = bytes((i*7+13) % 256 for i in range(512))
+            with disk.open("r+b") as stream:
+                stream.seek(-1024, 2)
+                stream.write(neighbor)
     wav = folder / ("out.wav" if case in ("T09", "T13") or callback else "output.wav")
     audio = (f"wav,id=snd0,path={wav},out.frequency=48000,out.channels=2,out.format=s16"
              if case in ("T07", "T09", "T13") or callback else "none,id=snd0")
@@ -139,9 +173,15 @@ def run_guest(case, folder, socket_dir, *, disk=None, callback=None, missing=Fal
             "-audiodev", audio, "-device", "virtio-sound-device,audiodev=snd0"]
     if case in GAME_CASES:
         args.append("-snapshot")
+    if case == "T09":
+        args.append("-no-shutdown")
+    env = None
+    if case in ("T09", "T13"):
+        from pcm_trace import qemu_command
+        args, env = qemu_command(args, folder, BUILD / "kernel.elf")
     deadline = time.monotonic() + (300 if case in ("T09", "T13") else 120 if case == "T08" or callback else 25)
     with (folder / "qemu.stderr").open("wb") as stderr:
-        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr)
+        proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr, env=env)
         messages = Queue()
         reader = Thread(target=collect_serial, args=(proc, folder/"serial.log", messages))
         reader.start()
@@ -174,6 +214,8 @@ def run_guest(case, folder, socket_dir, *, disk=None, callback=None, missing=Fal
             elif case in GAME_CASES:
                 exercise_game(case, folder, proc, messages, qmp, until, deadline)
             until(messages, f"[PASS] {case}", deadline)
+            if case == "T09":
+                quit_after_guest_shutdown(qmp, deadline)
             rc = proc.wait(timeout=max(0.01, deadline-time.monotonic()))
             if rc != 0:
                 raise RuntimeError(f"QEMU exit {rc}")
@@ -186,6 +228,7 @@ def run_guest(case, folder, socket_dir, *, disk=None, callback=None, missing=Fal
             reader.join()
             proc.stdout.close()
             proc.stdin.close()
+    check_serial_terminal(folder / "serial.log", case)
     if case == "T13":
         from stress_checks import check_stress_results
         check_stress_results(folder)
@@ -193,7 +236,7 @@ def run_guest(case, folder, socket_dir, *, disk=None, callback=None, missing=Fal
         cmd = [sys.executable, "tools/verify_audio.py", wav]
         if case == "T09":
             check_game_stats(folder)
-            cmd.extend(["--bgm", "assets/music/bgm1.wav"])
+            cmd.extend(["--bgm", "assets/music/bgm1.wav", "--pcm-trace", folder/"pcm-boundaries.tsv"])
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=90)
         (folder/"audio-check.txt").write_text(result.stdout + result.stderr)
         print((result.stdout + result.stderr).strip(), flush=True)
@@ -201,7 +244,7 @@ def run_guest(case, folder, socket_dir, *, disk=None, callback=None, missing=Fal
     if case == "T06":
         with disk.open("rb") as stream:
             stream.seek(-1024, 2)
-            if stream.read(512) != bytes(512) or stream.read(512) != bytes(i ^ 0xa5 for i in range(256)) * 2:
+            if stream.read(512) != neighbor or stream.read(512) != bytes(i ^ 0xa5 for i in range(256)) * 2:
                 raise ValueError("host disk verification failed for last sector or its neighbor")
             stream.seek(512)
             if stream.read(700) != fixture.read_bytes():
@@ -216,6 +259,14 @@ def main():
     action.add_argument("--all", action="store_true")
     args = parser.parse_args()
     cases = CASES if args.all else (args.case,)
+    # Even a failed build or parser must not leave a previous PASS pointing
+    # at this run's evidence. Only the selected case directories are replaced.
+    (BUILD / "test_summary.log").unlink(missing_ok=True)
+    for case in cases:
+        folder = BUILD / "tests" / case
+        if folder.exists():
+            shutil.rmtree(folder)
+    subprocess.run(["make", "--no-print-directory", "build/kernel.elf"], check=True)
     rows, passed, blocked = ["CASE  STATUS   ELAPSED"], 0, 0
     game_setup = None
     for case in cases:
@@ -253,7 +304,8 @@ def main():
             status = "BLOCKED"
             blocked += 1
             print(f"{case}: {err}", flush=True)
-        except (OSError, ValueError, RuntimeError, EOFError, subprocess.SubprocessError) as err:
+        except (OSError, ValueError, RuntimeError, EOFError, struct.error,
+                wave.Error, subprocess.SubprocessError) as err:
             status = "FAIL"
             print(f"{case}: {err}; evidence: {folder}", file=sys.stderr, flush=True)
         rows.append(f"{case:4}  {status:7}  {time.monotonic()-start:.2f}s")
@@ -270,4 +322,8 @@ class MissingROM(Exception):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    import fcntl
+    BUILD.mkdir(exist_ok=True)
+    with (BUILD / ".test.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        sys.exit(main())

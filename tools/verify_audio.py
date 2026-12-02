@@ -108,14 +108,15 @@ def active_edge(pcm, reverse=False):
 def align_start(actual, reference):
     # The backend can prepend silence. Refine the threshold crossing against
     # both channels, then keep this single sample clock through the entire capture.
-    near = active_edge(actual) - active_edge(reference)
-    left = max(128, -near + 128)
+    first_note = active_edge(reference)
+    near = active_edge(actual) - first_note
+    left = max(0, first_note-128, -near+96)
     stop = min(left + 4800, len(reference) // 2, len(actual) // 2 - near - 96)
     if stop <= left:
         raise ValueError("insufficient audio for melody alignment")
     def score(origin):
         xy = yy = 0
-        for i in range(left, stop, 12):
+        for i in range(left, stop):
             for ch in (0, 1):
                 x = reference[2*i + ch]
                 y = actual[2*(origin+i) + ch]
@@ -125,43 +126,76 @@ def align_start(actual, reference):
     return max(range(near - 96, near + 97), key=score)
 
 
-def verify_bgm(path, reference_path, minimum_seconds=118):
+def pcm_window(path, wav_frames):
+    lines = Path(path).read_text().splitlines()
+    if (len(lines) < 3 or lines[0] not in ("case T09", "case T13") or
+            lines[1] != "event sink_frames submitted_frames avail_idx used_idx stress"):
+        raise ValueError("missing PCM observer fields or test identity")
+    case = lines[0].split()[1]
+    expected = ["play", "phase", "off", "sink-close"]
+    if case == "T13":
+        expected[2:2] = ["phase", "phase"]
+    rows = []
+    for line in lines[2:]:
+        kind, sink, submitted, avail, used, stress = line.split()
+        sink, submitted, avail, used, stress = map(int, (sink, submitted, avail, used, stress))
+        queued = (avail-used) & 0xffff
+        if (min(sink, submitted, avail, used) < 0 or not 0 <= queued <= 6 or
+                submitted % 480 or (submitted//480) % 65536 != avail or stress not in (0, 1)):
+            raise ValueError(f"inconsistent guest PCM transport counters at {kind}")
+        completed = submitted - 480*queued
+        # The device can have a partially consumed 480-frame descriptor.
+        # QEMU 8.2 wavaudio uses 1024 frames each for mixing and backend staging.
+        if not (0 <= sink <= submitted and sink-479 <= completed <= sink+2*1024):
+            raise ValueError(f"{kind}: WAV sink {sink} inconsistent with guest TX completed {completed}")
+        if rows and (sink < rows[-1][1] or submitted < rows[-1][2] or completed < rows[-1][3]):
+            raise ValueError(f"PCM counters went backwards at {kind}")
+        rows.append((kind, sink, submitted, completed, stress))
+    if [r[0] for r in rows] != expected:
+        raise ValueError(f"{case}: missing playback, mode or shutdown observations")
+    if rows[0][3] or rows[0][4] or rows[-1][4]:
+        raise ValueError("unexpected initial completion or stress mode at playback/shutdown")
+    if wav_frames != rows[-1][1]:
+        raise ValueError(f"WAV has {wav_frames} frames; QEMU sink accepted {rows[-1][1]}")
+    phases = rows[1:-2]
+    if [r[4] for r in phases] != ([0, 1, 0] if case == "T13" else [0]):
+        raise ValueError(f"{case}: observed stress modes do not match the physical F2 sequence")
+    ends = phases[1:] + [rows[-2]]
+    windows = [(end[1]-start[1], end[3]-start[3]) for start, end in zip(phases, ends)]
+    thresholds = [30, 120, 3] if case == "T13" else [120]
+    for (played, completed), seconds in zip(windows, thresholds):
+        if played < 48000*seconds:
+            raise ValueError(f"{case}: only {played} actual WAV frames in required {seconds}s phase")
+        print(f"PCM phase: sink_frames={played}, completed_TX_frames={completed}")
+    return rows[0][1]
+
+
+def verify_bgm(path, reference_path, minimum_seconds=118, *, trace=None):
     rate, actual = read_stereo(path)
     _, reference = read_stereo(reference_path)
-    cycle = len(reference) // 2
-    origin = align_start(actual, reference)
-    begin = max(0, origin)
-    end = active_edge(actual, reverse=True) + 1
-    duration = (end - begin) / rate
-    if duration < minimum_seconds:
-        raise ValueError(f"only {duration:.3f}s of music; need at least {minimum_seconds}s")
-    # Check every full 20 ms window on both channels. The reference includes
-    # the score's rests and harmonics: wrong notes, skipped material and short
-    # repeats diverge while a correctly rendered loop remains phase aligned.
-    window = rate // 50
-    minimum = 1.0
-    for start in range(begin, end - window + 1, window):
-        for ch in (0, 1):
-            xx = yy = xy = 0
-            for i in range(start, start + window, 12):
-                x = reference[2*((i - origin) % cycle) + ch]
-                y = actual[2*i + ch]
-                xx += x*x
-                yy += y*y
-                xy += x*y
-            count = (window + 11) // 12
-            if xx < count * 60**2:
-                match = yy < count * 250**2
-            else:
-                correlation = xy / math.sqrt(xx * yy) if yy else 0
-                minimum = min(minimum, correlation)
-                gain = math.sqrt(yy / xx)
-                match = correlation >= 0.93 and 0.6 <= gain <= 1.5
-            if not match:
-                raise ValueError(f"melody or rest mismatch at {(start-begin)/rate:.3f}s, "
-                                 f"channel {ch+1}")
-    print(f"BGM S16 stereo {rate} Hz, verified {duration:.3f}s, "
-          f"reference loop={cycle/rate:.3f}s, minimum correlation={minimum:.3f}")
+    if not reference:
+        raise ValueError("empty reference WAV")
+    wav_frames = len(actual)//2
+    origin = pcm_window(trace, wav_frames) if trace is not None else align_start(actual, reference)
+    if origin < 0:
+        raise ValueError("WAV is missing the start of the reference track")
+    if any(actual[:2*origin]):
+        raise ValueError("audio present before guest PCM_START")
+    frames = wav_frames-origin
+    if frames < rate*minimum_seconds:
+        raise ValueError(f"only {frames} frames; need {rate*minimum_seconds:g}")
+    # Both paths use the QEMU WAV backend at the unmodified native sample
+    # rate/gain. Compare the entire file, including the score's rests and
+    # its last partial device period. The expected clock starts at PCM_START.
+    for start in range(2*origin, len(actual), len(reference)):
+        observed = actual[start:start+len(reference)]
+        expected = reference[:len(observed)]
+        if observed != expected:
+            i = next(i for i, (x, y) in enumerate(zip(expected, observed)) if x != y)
+            raise ValueError(f"BGM mismatch at WAV frame {(start+i)//2}, channel {1+i%2}: "
+                             f"expected {expected[i]}, got {observed[i]}")
+    print(f"BGM S16 stereo {rate} Hz, verified {frames/rate:.3f}s, "
+          f"{frames} complete stereo frames, exact PCM including final partial period")
 
 
 def compare_segment(samples, reference, first, last, cursor, volume, paused):
@@ -253,12 +287,15 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--controls", metavar="QMP_KEYS", help="check T14 music commands against actual PCM")
     mode.add_argument("--bgm", metavar="REFERENCE", help="check 118+s against this music loop")
+    parser.add_argument("--pcm-trace", metavar="BOUNDARIES", help="bind unmodified BGM to observed guest and WAV counters")
     args = parser.parse_args()
+    if args.pcm_trace and not args.bgm:
+        parser.error("--pcm-trace requires --bgm")
     try:
         if args.controls:
             print(verify_controls(args.wav, args.controls))
         elif args.bgm:
-            verify_bgm(args.wav, args.bgm)
+            verify_bgm(args.wav, args.bgm, trace=args.pcm_trace)
         else:
             verify(args.wav)
     except (OSError, EOFError, ValueError, wave.Error) as error:

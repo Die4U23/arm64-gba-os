@@ -6,8 +6,13 @@ import time
 from pathlib import Path
 
 
+class GuestNotRunning(RuntimeError):
+    """QEMU rejected a key event because the virtual CPU is already stopped."""
+
+
 class QMP:
     def __init__(self, path, timeout=5):
+        self.timeout = timeout
         self.socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.socket.settimeout(timeout)
         deadline = time.monotonic() + timeout
@@ -37,16 +42,27 @@ class QMP:
 
     def command(self, name, args=None):
         packet = {"execute": name, "arguments": args or {}}
+        deadline = time.monotonic() + self.timeout
+        self.socket.settimeout(self.timeout)
         self.socket.sendall(json.dumps(packet).encode() + b"\n")
         while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"QMP {name}: response timed out")
+            self.socket.settimeout(remaining)
             reply = self._read()
             if "error" in reply:
-                raise RuntimeError(f"QMP {name}: {reply['error']}")
+                reason = reply["error"]
+                if name == "input-send-event" and reason.get("desc") == "VM not running":
+                    raise GuestNotRunning(f"QMP {name}: {reason}")
+                raise RuntimeError(f"QMP {name}: {reason}")
             if "return" in reply:
                 return reply["return"]
 
     def screendump(self, path):
-        self.command("screendump", {"filename": str(Path(path).resolve())})
+        target = Path(path).resolve()
+        target.unlink(missing_ok=True)
+        self.command("screendump", {"filename": str(target)})
 
     def key(self, qcode, down):
         self.command("input-send-event", {"events": [
