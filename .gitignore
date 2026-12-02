@@ -1,7 +1,12 @@
 # 本地构建、测试及打包产物
 /build/
 /dist/
+__pycache__/
 
 # 本地资源盘、运行时存档及游戏 ROM
 *.img
 *.gba
+*.wav
+!/assets/music/bgm1.wav
+!/assets/music/bgm2.wav
+*.ppm
